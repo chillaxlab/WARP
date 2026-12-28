@@ -22,6 +22,8 @@ const Version = '1.0', Build = '2026-12-27 16:03:10';
  *                    读写全部直连 KV（见第 3.1 节）。缓存只覆盖 WARP 凭证
  *                    （warp:wg:v1 / warp:masque:v1）；订阅 token（auth:subToken）与
  *                    VPN Gate 库存（vpngate:pool:v2）任何情况下都直读 KV
+ *   MAX_NODES_PER_PROTOCOL 可选，每协议最多生成的节点数（三协议合计 = 该值 × 3）；
+ *                    默认 5（共 15 个节点），非法值回退默认（见 maxNodesPerProtocol）
  *
  * 路由
  *   GET  /                    登录页（反代 raw，失败回退内置页）
@@ -1272,6 +1274,32 @@ const PROTOCOL_H2 = "MASQUE_H2";
 const PROTOCOL_H3 = "MASQUE_H3";
 /** 协议固定顺序：决定节点块顺序与节点名顺序。 */
 const PROTOCOL_ORDER = [PROTOCOL_AWG, PROTOCOL_H2, PROTOCOL_H3];
+/**
+ * 每个协议最终最多生成的节点数默认值（三协议合计 5 × 3 = 15 个）。
+ * 实际取值由环境变量 `MAX_NODES_PER_PROTOCOL` 决定（见 maxNodesPerProtocol）；
+ * 未配置或非法时回退该常量。在 expandEndpoints 展开后截断生效：
+ * 无论内置 CFG.endpoints 还是在线 ips.json 给出多少端点，最终 YAML / 小火箭订阅 / /stats
+ * 的每协议节点数都不超过该值。
+ */
+const DEFAULT_MAX_NODES_PER_PROTOCOL = 5;
+/**
+ * 解析每协议节点数上限：读环境变量 MAX_NODES_PER_PROTOCOL（字符串或数字），
+ * 仅接受 ≥1 的安全整数；未配置 / 空串 / 非法值回退 DEFAULT_MAX_NODES_PER_PROTOCOL。
+ * @param {object} [env] Worker 环境
+ * @returns {number} 每协议节点数上限（≥1 的整数）
+ */
+function maxNodesPerProtocol(env) {
+    const raw = env ? env.MAX_NODES_PER_PROTOCOL : undefined;
+    if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1) return raw;
+    if (typeof raw === "string") {
+        const text = raw.trim();
+        if (/^[1-9]\d*$/.test(text)) {
+            const n = Number(text);
+            if (Number.isSafeInteger(n)) return n;
+        }
+    }
+    return DEFAULT_MAX_NODES_PER_PROTOCOL;
+}
 /** 端口合法区间（含两端）。 */
 const PORT_MIN = 1;
 const PORT_MAX = 65535;
@@ -2130,17 +2158,21 @@ function randomIpv6FromCidr(text) {
  * @param {boolean} [includeIpv6] 来源为 IPv6 请求时追加该协议 `ipv6s` 的补充端点（端口复用 `ports`；默认 false）
  * @returns {Array<{ip: string, port: number}>} 展开后的端点列表，长度 ≥ 1
  */
-function expandEndpoints(protocol, masque, endpoints = CFG.endpoints, includeIpv6 = false) {
+function expandEndpoints(protocol, masque, endpoints = CFG.endpoints, includeIpv6 = false, maxNodes = DEFAULT_MAX_NODES_PER_PROTOCOL) {
     const fallback = defaultEndpoint(protocol, masque);
     const config = endpointConfig(protocol, endpoints);
     const rawIps = config && Array.isArray(config.ips) ? config.ips : [];
     const rawPorts = config && Array.isArray(config.ports) ? config.ports : [];
-    const list = expandEndpointEntries(rawIps, rawPorts, fallback);
-    if (!includeIpv6) return list;
-    const ipv6s = config ? normalizeIpv6s(config.ipv6s) : null;
-    if (!ipv6s) return list;
-    // ipv6s 不单独配端口，统一复用该协议原有 ports
-    return list.concat(expandEndpointEntries(ipv6s, rawPorts, fallback, { ipv6: true }));
+    let list = expandEndpointEntries(rawIps, rawPorts, fallback);
+    if (includeIpv6) {
+        const ipv6s = config ? normalizeIpv6s(config.ipv6s) : null;
+        if (ipv6s) {
+            // ipv6s 不单独配端口，统一复用该协议原有 ports
+            list = list.concat(expandEndpointEntries(ipv6s, rawPorts, fallback, { ipv6: true }));
+        }
+    }
+    // 每协议节点数上限（IPv4 / IPv6 合并后截断），保证最终节点总数 = 上限 × 3。
+    return list.slice(0, maxNodes);
 }
 
 /**
@@ -2210,9 +2242,10 @@ function endpointNodeCount(entry, portCount) {
  * `{ ok: true, AmneziaWG: 60, MASQUE_H2: 14, MASQUE_H3: 28, total: 102 }`。
  *
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
+ * @param {number} [maxNodes] 每协议节点数上限（缺省 DEFAULT_MAX_NODES_PER_PROTOCOL）
  * @returns {object} 统计对象（`ok` + 各协议节点数 + `total`）
  */
-function 统计节点数(endpoints = CFG.endpoints) {
+function 统计节点数(endpoints = CFG.endpoints, maxNodes = DEFAULT_MAX_NODES_PER_PROTOCOL) {
     const counts = {};
     let total = 0;
     for (const protocol of PROTOCOL_ORDER) {
@@ -2225,8 +2258,9 @@ function 统计节点数(endpoints = CFG.endpoints) {
         const portCount = rawPorts.length ? rawPorts.length : 1;
         let count = 0;
         for (const entry of entries) count += endpointNodeCount(entry, portCount);
-        counts[protocol] = count;
-        total += count;
+        // 与 expandEndpoints 的截断规则一致：每协议最终节点数不超过 maxNodes
+        counts[protocol] = Math.min(count, maxNodes);
+        total += counts[protocol];
     }
     return { ok: true, ...counts, total };
 }
@@ -2477,17 +2511,18 @@ function renderProxy(protocol, wg, masque, endpoint, name) {
  * @param {object} masque MASQUE 设备记录（KV warp:masque:v1）
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
  * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时在各协议 IPv4 节点后追加 ipv6s 补充节点）
+ * @param {number} [maxNodes] 每协议节点数上限（缺省 DEFAULT_MAX_NODES_PER_PROTOCOL）
  * @returns {{proxies: string, nodeNames: string[]}}
  *          proxies 首字符为 "\n"；nodeNames 顺序与 proxies 中的节点顺序一致。
  */
-function 生成proxies(wg, masque, endpoints = CFG.endpoints, includeIpv6 = false) {
+function 生成proxies(wg, masque, endpoints = CFG.endpoints, includeIpv6 = false, maxNodes = DEFAULT_MAX_NODES_PER_PROTOCOL) {
     const used = new Set();
     const nodeNames = [];
     const blocks = [];
 
     for (const protocol of PROTOCOL_ORDER) {
         // 每协议独立展开（序号各自从 1 起）；IPv6 来源时同协议 IPv4 在前、IPv6 补充节点在后，序号连续
-        expandEndpoints(protocol, masque, endpoints, includeIpv6).forEach((endpoint, index) => {
+        expandEndpoints(protocol, masque, endpoints, includeIpv6, maxNodes).forEach((endpoint, index) => {
             const baseName = `${protocol}-${index + 1}`;
             const name = uniqueNodeName(used, baseName);
             nodeNames.push(name);
@@ -2693,10 +2728,11 @@ function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "",
  *        序号数值升序，首项固定「🚀 节点选择」），两者顺序可以不同
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
  * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
+ * @param {number} [maxNodes] 每协议节点数上限（缺省 DEFAULT_MAX_NODES_PER_PROTOCOL）
  * @returns {string} 可被 mihomo 直接加载的完整 YAML（确定性输出，无时间戳）
  */
-function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpoints, includeIpv6 = false) {
-    const { proxies, nodeNames } = 生成proxies(wg, masque, endpoints, includeIpv6);
+function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpoints, includeIpv6 = false, maxNodes = DEFAULT_MAX_NODES_PER_PROTOCOL) {
+    const { proxies, nodeNames } = 生成proxies(wg, masque, endpoints, includeIpv6, maxNodes);
     const gate = Array.isArray(vpnGateNodes) ? vpnGateNodes : [];
     // 每个落地节点块自带前导 "\n"；用 "\n" 连接后相邻两块之间恰好是 1 个空行
     const vpnGateProxies = gate.map(renderVpnGateProxy).join("\n");
@@ -2858,14 +2894,15 @@ function shadowrocketMasqueLink(dev, endpoint, name, network) {
  * @param {object} masque MASQUE 设备记录（KV warp:masque:v1）
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
  * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
+ * @param {number} [maxNodes] 每协议节点数上限（缺省 DEFAULT_MAX_NODES_PER_PROTOCOL）
  * @returns {string[]} 链接数组，顺序与 mihomo 订阅里的节点顺序一致
  */
-function 生成Shadowrocket链接(wg, masque, endpoints = CFG.endpoints, includeIpv6 = false) {
+function 生成Shadowrocket链接(wg, masque, endpoints = CFG.endpoints, includeIpv6 = false, maxNodes = DEFAULT_MAX_NODES_PER_PROTOCOL) {
     const used = new Set();
     const links = [];
 
     for (const protocol of PROTOCOL_ORDER) {
-        expandEndpoints(protocol, masque, endpoints, includeIpv6).forEach((endpoint, index) => {
+        expandEndpoints(protocol, masque, endpoints, includeIpv6, maxNodes).forEach((endpoint, index) => {
             const name = uniqueNodeName(used, `${protocol}-${index + 1}`);
             if (protocol === PROTOCOL_AWG) {
                 links.push(shadowrocketWgLink(wg, endpoint, name));
@@ -2886,10 +2923,11 @@ function 生成Shadowrocket链接(wg, masque, endpoints = CFG.endpoints, include
  * @param {object} masque MASQUE 设备记录
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
  * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
+ * @param {number} [maxNodes] 每协议节点数上限（缺省 DEFAULT_MAX_NODES_PER_PROTOCOL）
  * @returns {string} Base64 订阅正文（UTF-8 安全）
  */
-function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, includeIpv6 = false) {
-    const links = 生成Shadowrocket链接(wg, masque, endpoints, includeIpv6);
+function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, includeIpv6 = false, maxNodes = DEFAULT_MAX_NODES_PER_PROTOCOL) {
+    const links = 生成Shadowrocket链接(wg, masque, endpoints, includeIpv6, maxNodes);
     if (!links.length) throw new Error("shadowrocket subscription is empty");
     return b64(te.encode(links.join("\n")));
 }
@@ -2920,6 +2958,11 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
  * 任何失败（网络、解析、KV）都不影响订阅生成：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]。
  * ------------------------------------------------------------------------- */
 
+/**
+ * 是否在 YAML 订阅中附带 VPN Gate OpenVPN 落地节点。
+ * 当前固定为 false：不请求上游、不读写 KV 库存，订阅里只输出 WARP 节点（固定 15 个）。
+ */
+const ENABLE_VPN_GATE = false;
 /** VPN Gate 公共 API 地址（iphone CSV 接口，第 14 列为 .ovpn 的 base64）。 */
 const VPNGATE_API_URL = "https://www.vpngate.net/api/iphone/";
 /**
@@ -4534,22 +4577,21 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
 
     // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；其余一律 mihomo YAML
     const shadowrocket = isShadowrocketUa(ua);
+    const maxNodes = maxNodesPerProtocol(env);
     let body = "";
     try {
         if (shadowrocket) {
             // 小火箭订阅不含落地节点：不请求 VPN Gate、也不读 / 不写 vpngate:pool:v2，
             // 但同样实时拉一次 admin/ips.json 决定节点端点
             const endpoints = await resolveEndpoints(env, ua);
-            body = 生成Shadowrocket订阅(wg, masque, endpoints, includeIpv6);
+            body = 生成Shadowrocket订阅(wg, masque, endpoints, includeIpv6, maxNodes);
         } else {
-            // YAML 订阅：并行取 VPN Gate 落地节点（库存 + 上游最新版合并）与在线端点配置。
-            // 两者都永不抛错：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]；
-            // resolveEndpoints 失败时回退内置 CFG.endpoints。订阅照常 200。
-            const [vpnGateNodes, endpoints] = await Promise.all([
-                loadVPNGatePool(env),
-                resolveEndpoints(env, ua),
-            ]);
-            body = 生成完整配置(wg, masque, vpnGateNodes, endpoints, includeIpv6);
+            // YAML 订阅：VPN Gate 落地节点已关闭（ENABLE_VPN_GATE = false），
+            // 只输出 WARP 节点（每协议截断为 MAX_NODES_PER_PROTOCOL 环境变量指定的上限，默认 5，共 15 个），
+            // 「🏠 落地选择」只剩 ["🚀 节点选择"]。端点仍按原逻辑合并内置 CFG.endpoints + 在线 ips.json。
+            const endpoints = await resolveEndpoints(env, ua);
+            const vpnGateNodes = ENABLE_VPN_GATE ? await loadVPNGatePool(env) : [];
+            body = 生成完整配置(wg, masque, vpnGateNodes, endpoints, includeIpv6, maxNodes);
         }
     } catch {
         // 凭证损坏同样不给提示，避免暴露内部状态
@@ -4586,7 +4628,7 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
  */
 async function handleStats(env, method = "GET", ua = "") {
     const endpoints = await resolveEndpoints(env, ua);
-    const stats = 统计节点数(endpoints);
+    const stats = 统计节点数(endpoints, maxNodesPerProtocol(env));
     if (method === "HEAD") return new Response(null, { status: 200, headers: JSON_HEADERS });
     return json(stats);
 }
